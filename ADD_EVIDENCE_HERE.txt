@@ -1,0 +1,1 @@
+After testing, add screenshots showing the gateway receiving readings and an MQTT client receiving messages.
