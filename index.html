@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sensor & Actuator | IoT Dashboard</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root { color-scheme: dark; --bg:#0b1020; --panel:#151d33; --muted:#9aa8c7; --text:#edf2ff; --accent:#7c8cff; --good:#35c98b; --bad:#ff7185; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,Segoe UI,Arial,sans-serif; background:linear-gradient(145deg,#0b1020,#111a31); color:var(--text); }
+    main { width:min(1000px,94%); margin:32px auto; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap; margin-bottom:22px; }
+    h1 { font-size:clamp(1.5rem,4vw,2.2rem); margin:0; }
+    .sub,.muted { color:var(--muted); }
+    .status { padding:8px 13px; border-radius:99px; background:#293149; font-size:.9rem; }
+    .status.online { background:#123d32; color:#8af0c2; }
+    .status.offline { background:#482333; color:#ffb2bd; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px; }
+    .card { background:rgba(21,29,51,.94); border:1px solid #293653; border-radius:17px; padding:20px; box-shadow:0 12px 35px #0003; }
+    .label { color:var(--muted); font-size:.9rem; }
+    .value { font-size:2.3rem; font-weight:750; margin-top:8px; }
+    .unit { font-size:1rem; color:var(--muted); }
+    form { display:grid; grid-template-columns:2fr 2fr auto; gap:10px; align-items:end; }
+    label { display:block; color:var(--muted); font-size:.85rem; margin-bottom:6px; }
+    input { width:100%; padding:11px; border-radius:9px; border:1px solid #3a4968; background:#0d1528; color:var(--text); }
+    button { padding:12px 18px; border:0; border-radius:9px; background:var(--accent); color:white; font-weight:700; cursor:pointer; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    .chart-wrap { height:300px; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; color:#c7d4f3; background:#0c1426; padding:14px; border-radius:10px; }
+    footer { margin:20px 0 40px; font-size:.85rem; color:var(--muted); line-height:1.5; }
+    @media(max-width:650px) { form { grid-template-columns:1fr; } .chart-wrap { height:240px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Ultrasonic Sensor Dashboard</h1>
+      <div class="sub">Arduino Uno · HC-SR04 · MQTT</div>
+    </div>
+    <div id="status" class="status offline">Disconnected</div>
+  </header>
+
+  <section class="card" style="margin-bottom:14px">
+    <form id="connectForm">
+      <div>
+        <label for="broker">Secure WebSocket broker URL</label>
+        <input id="broker" value="wss://broker.emqx.io:8084/mqtt" required>
+      </div>
+      <div>
+        <label for="topic">MQTT topic</label>
+        <input id="topic" value="upstartinterns/deepak/ultrasonic" required>
+      </div>
+      <button id="connectButton" type="submit">Connect</button>
+    </form>
+    <p class="muted" style="margin-bottom:0;font-size:.85rem">Use the same broker and topic in the Python gateway. This public broker is for demonstration only; do not send private data.</p>
+  </section>
+
+  <section class="grid" style="margin-bottom:14px">
+    <div class="card">
+      <div class="label">Latest distance</div>
+      <div class="value"><span id="distance">--</span> <span class="unit">cm</span></div>
+    </div>
+    <div class="card">
+      <div class="label">Device</div>
+      <div class="value" style="font-size:1.25rem" id="device">Waiting</div>
+    </div>
+    <div class="card">
+      <div class="label">Last message</div>
+      <div class="value" style="font-size:1.1rem" id="lastSeen">Never</div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom:14px">
+    <h2 style="font-size:1.1rem;margin-top:0">Live distance history</h2>
+    <div class="chart-wrap"><canvas id="distanceChart"></canvas></div>
+  </section>
+
+  <section class="card">
+    <h2 style="font-size:1.1rem;margin-top:0">Latest MQTT payload</h2>
+    <pre id="payload">No message received yet.</pre>
+  </section>
+
+  <footer>
+    Reliability: the dashboard reconnects automatically and limits the chart to the latest 30 readings.
+    The gateway buffers readings while its MQTT connection is unavailable. The browser dashboard needs an
+    internet connection and an available MQTT-over-WebSocket endpoint.
+  </footer>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let client = null;
+  const points = [];
+  const chart = new Chart($("distanceChart"), {
+    type: "line",
+    data: { labels: [], datasets: [{ label: "Distance (cm)", data: [], borderColor: "#8b9aff",
+      backgroundColor: "rgba(139,154,255,.15)", fill: true, tension: .25, pointRadius: 2 }] },
+    options: { responsive: true, maintainAspectRatio: false, animation: false,
+      scales: { x: { ticks: { color: "#9aa8c7", maxTicksLimit: 7 }, grid: { color: "#293653" } },
+                y: { beginAtZero: true, ticks: { color: "#9aa8c7" }, grid: { color: "#293653" } } },
+      plugins: { legend: { labels: { color: "#edf2ff" } } } }
+  });
+
+  function setStatus(message, online) {
+    $("status").textContent = message;
+    $("status").className = "status " + (online ? "online" : "offline");
+  }
+
+  function connect(event) {
+    if (event) event.preventDefault();
+    if (client) { client.end(true); client = null; }
+    const broker = $("broker").value.trim();
+    const topic = $("topic").value.trim();
+    if (!broker || !topic) return;
+    setStatus("Connecting…", false);
+    $("connectButton").disabled = true;
+
+    client = mqtt.connect(broker, {
+      clientId: "sensor_dashboard_" + Math.random().toString(16).slice(2, 10),
+      clean: true, connectTimeout: 10000, reconnectPeriod: 3000
+    });
+
+    client.on("connect", () => {
+      setStatus("Connected · subscribing", true);
+      $("connectButton").disabled = false;
+      client.subscribe(topic, { qos: 0 }, (err) => {
+        if (err) setStatus("Subscribe failed", false);
+        else setStatus("Connected · listening", true);
+      });
+    });
+    client.on("reconnect", () => setStatus("Reconnecting…", false));
+    client.on("offline", () => setStatus("Offline", false));
+    client.on("error", (err) => {
+      setStatus("Connection error", false);
+      console.error("MQTT error:", err);
+      $("connectButton").disabled = false;
+    });
+    client.on("message", (receivedTopic, message) => {
+      let data;
+      const raw = message.toString();
+      try { data = JSON.parse(raw); }
+      catch { $("payload").textContent = raw; return; }
+
+      const rawDistance = data.distance_cm ?? data.distanceCm ?? data.distance ?? data.distanceCM;
+      const distance = Number(rawDistance);
+      if (Number.isFinite(distance)) {
+        $("distance").textContent = distance.toFixed(1);
+        points.push({ time: new Date().toLocaleTimeString(), distance });
+        if (points.length > 30) points.shift();
+        chart.data.labels = points.map(p => p.time);
+        chart.data.datasets[0].data = points.map(p => p.distance);
+        chart.update();
+      }
+      $("device").textContent = data.device || "Unknown device";
+      $("lastSeen").textContent = new Date().toLocaleTimeString();
+      $("payload").textContent = JSON.stringify({ topic: receivedTopic, ...data }, null, 2);
+    });
+  }
+  $("connectForm").addEventListener("submit", connect);
+  connect();
+})();
+</script>
+</body>
+</html>
